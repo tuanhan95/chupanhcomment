@@ -15,6 +15,7 @@ WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "20"))   # bỏ cuộc sau ch�
 MORE_SECONDS = int(os.environ.get("MORE_SECONDS", "45"))   # tổng thời gian tối đa để bấm "Xem thêm bình luận"
 WORKERS = max(1, min(8, int(os.environ.get("WORKERS", "3"))))  # số link chụp cùng lúc, mỗi luồng là một trình duyệt
 PER_HOST = 2                                               # tối đa 2 link cùng lúc trên một trang web
+KEEP_HOURS = float(os.environ.get("KEEP_HOURS", "24"))      # tự xóa ảnh sau khi chụp xong chừng này giờ
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE") == "1"     # chỉ dùng khi chạy thử trên máy
 OUT = Path(os.environ.get("OUT_DIR", "/tmp/shots"))
 
@@ -291,6 +292,17 @@ def work(job_id, todo, stores, folder, cache, slots):
         job["error"] = (str(e).splitlines() or [type(e).__name__])[0][:200]
 
 
+def expire(job_id):
+    """Xóa ảnh đã quá hạn; bảng kết quả và link ảnh vẫn giữ."""
+    with lock:
+        if job["id"] != job_id or job["running"]:
+            return  # đã có lượt mới, ảnh cũ đã được xóa khi lượt đó bắt đầu
+        for r in job["rows"]:
+            r["img"] = ""
+        job["expired"] = True
+        shutil.rmtree(OUT / job_id, ignore_errors=True)
+
+
 def run(job_id, items, stores):
     try:
         shutil.rmtree(OUT, ignore_errors=True)  # xóa ảnh của các lượt trước
@@ -311,6 +323,9 @@ def run(job_id, items, stores):
         job["error"] = str(e)[:200]
     finally:
         job["running"] = False
+        timer = threading.Timer(KEEP_HOURS * 3600, expire, [job_id])
+        timer.daemon = True
+        timer.start()
 
 
 @app.before_request
@@ -393,6 +408,7 @@ def download():
                     for v in (r["n"], r["url"], r["domain"], r["status"], r["text"], r["href"], r["img"],
                               r["r2"], r["imgbb"], r["upload_error"])])
     path = OUT / job["id"] / "ket-qua.zip"
+    path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("ket-qua.csv", "\ufeff" + table.getvalue())
         for r in rows:
@@ -441,7 +457,7 @@ async function poll(){clearTimeout(timer);let s;
  last=s.rows;$('copy').hidden=!s.rows.length||s.running;
  $('t').hidden=!s.rows.length;$('zip').hidden=!s.rows.length||s.running;$('go').disabled=s.running;$('stop').disabled=!s.running;
  if(s.id){const n=s.rows.filter(r=>r.status==='Có link').length;
-  $('msg').textContent=(s.error?'Lỗi: '+s.error+' · ':'')+(s.running?'Đang chụp: ':'Đã xong: ')+s.rows.length+'/'+s.total+' · Có link: '+n}
+  $('msg').textContent=(s.error?'Lỗi: '+s.error+' · ':'')+(s.running?'Đang chụp: ':'Đã xong: ')+s.rows.length+'/'+s.total+' · Có link: '+n+(s.expired?' · Ảnh trên máy chủ đã tự xóa vì quá hạn':'')}
  if(s.running)timer=setTimeout(poll,2000)}
 $('go').onclick=async()=>{$('go').disabled=true;const r=await post('/start',{links:$('links').value,domain:$('domain').value,stores:[...document.querySelectorAll('.ck input:checked')].map(x=>x.value)});
  if(!r.ok){$('msg').textContent=(await r.json()).error;$('go').disabled=false;return}poll()};
