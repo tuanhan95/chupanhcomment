@@ -11,7 +11,8 @@ from playwright.sync_api import sync_playwright
 
 PASSWORD = os.environ.get("APP_PASSWORD", "")
 MAX_LINKS = int(os.environ.get("MAX_LINKS", "200"))
-WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "20"))   # thời gian tối đa chờ comment hiện ra
+WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "20"))   # bỏ cuộc sau chừng này giây không có gì mới
+MORE_SECONDS = int(os.environ.get("MORE_SECONDS", "90"))   # tổng thời gian tối đa để bấm "Xem thêm bình luận"
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE") == "1"     # chỉ dùng khi chạy thử trên máy
 OUT = Path(os.environ.get("OUT_DIR", "/tmp/shots"))
 
@@ -46,6 +47,20 @@ FIND_JS = """(domain) => {
     if (re.test(h) && b.width > 0 && b.height > 0 && getComputedStyle(a).visibility !== 'hidden') return a;
   }
   return null;
+}"""
+
+# Bấm nút "Xem thêm bình luận" cuối cùng đang hiện (nhiều ngôn ngữ).
+MORE_JS = """() => {
+  const more = /(^|\\s)(more|más|mais|plus|mehr|thêm|altri|lebih|meer)(\\s|$)/i;
+  const cmt = /comment|comentario|comentário|kommentar|bình luận|commenti|komentar|reacties/i;
+  const list = [...document.querySelectorAll('button, [role=button]')].filter(b => {
+    const t = (b.innerText || '').normalize('NFC').trim();
+    return t.length < 50 && more.test(t) && cmt.test(t) && !b.disabled && !b.closest('a[href]') && b.getClientRects().length;
+  });
+  const b = list.pop();
+  if (!b) return false;
+  b.click();
+  return true;
 }"""
 
 # Vẽ ghi chú (và mũi tên nếu tìm thấy link) đè lên trang trước khi chụp.
@@ -111,6 +126,37 @@ def find_link(page, domain):
     return None
 
 
+def click_more(page):
+    for frame in page.frames:
+        try:
+            if frame.evaluate(MORE_JS):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def search(page, domain, quiet, limit, expand):
+    """Chờ `quiet` giây không cuộn (để trang tự nhảy tới comment), rồi cuộn và mở thêm bình luận."""
+    start = last_new = time.time()
+    while True:
+        el = find_link(page, domain)
+        now = time.time()
+        if el:
+            return el
+        if now - start < quiet:
+            page.wait_for_timeout(500)
+            last_new = time.time()
+            continue
+        if now - last_new > WAIT_SECONDS or now - start > limit:
+            return None
+        page.mouse.wheel(0, 900)  # cuộn để trang tải phần comment
+        page.wait_for_timeout(700)
+        if expand and click_more(page):
+            last_new = time.time()
+            page.wait_for_timeout(1300)
+
+
 def shoot(browser, url, domain, path, cache):
     if not public_host(urlsplit(url).hostname or "", cache):
         raise ValueError("Không mở được địa chỉ này")
@@ -129,15 +175,15 @@ def shoot(browser, url, domain, path, cache):
         code = res.status if res else 0
         el = None
         if domain:
-            end = time.time() + WAIT_SECONDS
-            page.wait_for_timeout(1500)
             page.mouse.move(800, 450)
-            while True:
-                el = find_link(page, domain)
-                if el or time.time() > end:
-                    break
-                page.mouse.wheel(0, 900)  # cuộn để trang tải phần comment
-                page.wait_for_timeout(700)
+            # Link dẫn thẳng tới một comment (Wix dùng ?commentId=...)
+            deep = re.search(r"[?&#]comment[-_]?id=|#comment", url, re.I)
+            if deep:
+                el = search(page, domain, quiet=8, limit=18, expand=False)
+                if not el:
+                    page.reload(wait_until="domcontentloaded", timeout=45000)
+            if not el:
+                el = search(page, domain, quiet=8 if deep else 1.5, limit=MORE_SECONDS, expand=True)
         else:
             page.wait_for_timeout(5000)
 
