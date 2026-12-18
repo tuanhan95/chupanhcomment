@@ -1,5 +1,5 @@
 """Chụp ảnh hàng loạt link, tìm link trỏ về website và đánh dấu lên ảnh."""
-import csv, hmac, io, ipaddress, os, re, socket, threading, time, uuid, zipfile
+import csv, hmac, io, ipaddress, os, queue, re, socket, threading, time, uuid, zipfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -12,7 +12,9 @@ from playwright.sync_api import sync_playwright
 PASSWORD = os.environ.get("APP_PASSWORD", "")
 MAX_LINKS = int(os.environ.get("MAX_LINKS", "200"))
 WAIT_SECONDS = int(os.environ.get("WAIT_SECONDS", "20"))   # bỏ cuộc sau chừng này giây không có gì mới
-MORE_SECONDS = int(os.environ.get("MORE_SECONDS", "90"))   # tổng thời gian tối đa để bấm "Xem thêm bình luận"
+MORE_SECONDS = int(os.environ.get("MORE_SECONDS", "45"))   # tổng thời gian tối đa để bấm "Xem thêm bình luận"
+WORKERS = max(1, min(8, int(os.environ.get("WORKERS", "3"))))  # số link chụp cùng lúc, mỗi luồng là một trình duyệt
+PER_HOST = 2                                               # tối đa 2 link cùng lúc trên một trang web
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE") == "1"     # chỉ dùng khi chạy thử trên máy
 OUT = Path(os.environ.get("OUT_DIR", "/tmp/shots"))
 
@@ -165,7 +167,9 @@ def shoot(browser, url, domain, path, cache):
     try:
         def guard(route):
             u = urlsplit(route.request.url)
-            if u.scheme in ("http", "https") and not public_host(u.hostname or "", cache):
+            if route.request.resource_type == "media":
+                route.abort()  # không tải video, âm thanh
+            elif u.scheme in ("http", "https") and not public_host(u.hostname or "", cache):
                 route.abort()
             else:
                 route.continue_()
@@ -213,7 +217,7 @@ def shoot(browser, url, domain, path, cache):
 
 
 def upload_r2(path, job_id):
-    client = boto3.client(
+    client = boto3.session.Session().client(
         "s3", endpoint_url=R2_ENDPOINT, region_name="auto",
         aws_access_key_id=env("R2_ACCESS_KEY_ID"), aws_secret_access_key=env("R2_SECRET_ACCESS_KEY"),
         config=Config(signature_version="s3v4", s3={"addressing_style": "path"}, connect_timeout=15, read_timeout=60,
@@ -250,26 +254,28 @@ def upload(store, path, job_id):
     return "", error
 
 
-def run(job_id, items, stores):
-    folder = OUT / job_id
-    folder.mkdir(parents=True, exist_ok=True)
-    cache = {}
+def work(job_id, todo, stores, folder, cache, slots):
+    """Một luồng: có trình duyệt riêng, lấy dần link trong danh sách chung."""
     try:
         with sync_playwright() as p:
             browser = None
-            for i, (url, domain) in enumerate(items, 1):
-                if job["stop"]:
+            while not job["stop"]:
+                try:
+                    i, url, domain = todo.get_nowait()
+                except queue.Empty:
                     break
-                name = f"{i:03d}-{re.sub(r'[^a-z0-9.-]', '', (urlsplit(url).hostname or '').lower())}.png"
+                host = (urlsplit(url).hostname or "").lower()
+                name = f"{i:03d}-{re.sub(r'[^a-z0-9.-]', '', host)}.png"
                 row = {"n": i, "url": url, "domain": domain, "status": "", "text": "", "href": "", "img": "",
                        "r2": "", "imgbb": "", "upload_error": ""}
                 try:
-                    if browser is None or not browser.is_connected():
-                        browser = p.chromium.launch(args=["--disable-dev-shm-usage"])
-                    row["status"], row["text"], row["href"] = shoot(browser, url, domain, folder / name, cache)
+                    with slots[host]:
+                        if browser is None or not browser.is_connected():
+                            browser = p.chromium.launch(args=["--disable-dev-shm-usage"])
+                        row["status"], row["text"], row["href"] = shoot(browser, url, domain, folder / name, cache)
                     row["img"] = name
                 except Exception as e:
-                    msg = str(e).splitlines()[0][:150]
+                    msg = (str(e).splitlines() or [type(e).__name__])[0][:150]
                     row["status"] = "Lỗi: " + ("trang tải quá lâu" if "Timeout" in msg else msg)
                 if row["img"]:
                     errors = []
@@ -282,7 +288,26 @@ def run(job_id, items, stores):
             if browser:
                 browser.close()
     except Exception as e:
-        job["error"] = str(e).splitlines()[0][:200]
+        job["error"] = (str(e).splitlines() or [type(e).__name__])[0][:200]
+
+
+def run(job_id, items, stores):
+    try:
+        folder = OUT / job_id
+        folder.mkdir(parents=True, exist_ok=True)
+        todo, slots = queue.Queue(), {}
+        for i, (url, domain) in enumerate(items, 1):
+            todo.put((i, url, domain))
+            slots.setdefault((urlsplit(url).hostname or "").lower(), threading.Semaphore(PER_HOST))
+        threads = [threading.Thread(target=work, args=(job_id, todo, stores, folder, {}, slots), daemon=True)
+                   for _ in range(min(WORKERS, len(items)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        job["rows"] = sorted(job["rows"], key=lambda r: r["n"])  # trả về đúng thứ tự đã dán
+    except Exception as e:
+        job["error"] = str(e)[:200]
     finally:
         job["running"] = False
 
@@ -357,7 +382,7 @@ def img(job_id, name):
 def download():
     if not job["id"]:
         abort(404)
-    rows = list(job["rows"])
+    rows = sorted(job["rows"], key=lambda r: r["n"])
     table = io.StringIO()
     w = csv.writer(table)
     w.writerow(["STT", "URL", "Website", "Trạng thái", "Anchor", "Link tìm thấy", "Ảnh", "Link ảnh R2", "Link ảnh ImgBB", "Lỗi tải ảnh lên"])
@@ -406,7 +431,7 @@ const post=(u,d={})=>fetch(u,{method:'POST',headers:{'Content-Type':'application
 function cell(tr,t,c){const d=tr.insertCell();d.textContent=t;if(c)d.className=c;return d}
 async function poll(){clearTimeout(timer);let s;
  try{s=await(await fetch('/status')).json()}catch(e){timer=setTimeout(poll,3000);return}
- if(s.id!==jobId){jobId=s.id;shown=0;body.innerHTML=''}
+ if(s.id!==jobId||!s.running){jobId=s.id;shown=0;body.innerHTML=''}
  for(;shown<s.rows.length;shown++){const r=s.rows[shown],tr=body.insertRow();
   cell(tr,r.n);cell(tr,r.url);cell(tr,r.status,['Có link','Đã chụp'].includes(r.status)?'ok':'bad');cell(tr,r.href?r.text+' → '+r.href:'');
   const d=cell(tr,'');if(r.img){const a=document.createElement('a'),i=new Image();a.href=i.src='/img/'+s.id+'/'+r.img;a.target='_blank';i.alt='Ảnh chụp '+r.n;i.loading='lazy';a.append(i);d.append(a)}
@@ -424,7 +449,7 @@ $('copy').onclick=async()=>{const c=v=>{v=String(v).replace(/\\s+/g,' ');return 
  const t=[['URL','Trạng thái','Link tìm thấy','Link ảnh R2','Link ảnh ImgBB'],...last.map(r=>[r.url,r.status,r.href,r.r2,r.imgbb])].map(r=>r.map(c).join('\\t')).join('\\n');
  try{await navigator.clipboard.writeText(t);$('copy').textContent='Đã chép'}catch(e){$('copy').textContent='Không chép được, hãy tải file .zip'}
  setTimeout(()=>$('copy').textContent='Chép bảng để dán vào Google Sheets',2500)};
-$('stop').onclick=()=>{post('/stop');$('msg').textContent='Đang dừng sau link hiện tại...'};poll();
+$('stop').onclick=()=>{post('/stop');$('msg').textContent='Đang dừng sau các link đang chụp...'};poll();
 </script></body></html>"""
 
 if __name__ == "__main__":
