@@ -1,5 +1,5 @@
 """Chụp ảnh hàng loạt link, tìm link trỏ về website và đánh dấu lên ảnh."""
-import csv, hmac, io, ipaddress, os, queue, re, socket, threading, time, uuid, zipfile
+import csv, hmac, io, ipaddress, os, queue, re, shutil, socket, threading, time, uuid, zipfile
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -293,6 +293,7 @@ def work(job_id, todo, stores, folder, cache, slots):
 
 def run(job_id, items, stores):
     try:
+        shutil.rmtree(OUT, ignore_errors=True)  # xóa ảnh của các lượt trước
         folder = OUT / job_id
         folder.mkdir(parents=True, exist_ok=True)
         todo, slots = queue.Queue(), {}
